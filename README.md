@@ -36,7 +36,7 @@
 
 ### 直接运行
 
-下载 `SmartTyper.exe`，双击即可。无需安装、无需依赖。
+到 [Releases](https://github.com/GitHubjunjun/SmartTyper/releases/latest) 下载 `SmartTyper.exe`，双击即可。无需安装、无需依赖。
 
 ### 从源码编译
 
