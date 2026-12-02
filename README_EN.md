@@ -36,7 +36,7 @@ Some input fields **block pasting** (online exams, certain web forms, remote des
 
 ### Run directly
 
-Download `SmartTyper.exe` and double-click it. No installation, no dependencies.
+Download `SmartTyper.exe` from [Releases](https://github.com/GitHubjunjun/SmartTyper/releases/latest) and double-click it. No installation, no dependencies.
 
 ### Build from source
 
