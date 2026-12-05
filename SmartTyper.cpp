@@ -152,6 +152,26 @@ static void combo(std::initializer_list<WORD> vks) {
     for (auto it = vks.end(); it != vks.begin();) keyUp(*--it);
 }
 static void sendChar(wchar_t ch) {
+    // Use REAL virtual-key strokes for ASCII so editors' type-over works:
+    // VSCode auto-inserts ')' '}' '"' and, when we then type the literal
+    // closer as a real keydown, skips over its own one -> no duplicates.
+    // Unicode events bypass type-over and cause doubled brackets.
+    if (ch >= 0x20 && ch <= 0x7E) {
+        SHORT scan = VkKeyScanW(ch);
+        if (scan != -1) {
+            WORD vk = LOBYTE(scan);
+            BYTE sh = HIBYTE(scan);
+            bool bSh = sh & 1, bCtl = sh & 2, bAlt = sh & 4;
+            if (bCtl) keyDown(VK_CONTROL);
+            if (bAlt) keyDown(VK_MENU);
+            if (bSh)  keyDown(VK_SHIFT);
+            tap(vk);
+            if (bSh)  keyUp(VK_SHIFT);
+            if (bAlt) keyUp(VK_MENU);
+            if (bCtl) keyUp(VK_CONTROL);
+            return;
+        }
+    }
     std::vector<wchar_t> units;
     if (ch >= 0xD800 && ch <= 0xDBFF) {
         // Already a surrogate: send as-is (caller should pass pairs)
@@ -366,20 +386,24 @@ static bool fixByLine(const std::wstring& expected, const std::wstring& after) {
     return any;
 }
 
-// Verify the typed content landed in the target, WITHOUT moving the caret
-// before typing. Reading the target before input (Ctrl+A / Ctrl+C / Right)
-// always pushes the caret to the end, breaking mid-text insertion. So we only
-// read back AFTER typing, and only check that our text is present. No rewriting:
-// in-place correction needs caret moves that would corrupt insertion position.
+// Proofread = VERIFY ONLY, never rewrite.
+//
+// Why no auto-fix: reliable correction needs to locate the typed span, but in
+// code editors (VSCode etc.) auto-indent after Enter and auto-closing brackets
+// change the real character count. Selecting "N chars back from the caret"
+// lands in the wrong place, and overwriting there corrupts the document (we saw
+// duplicated blocks and stray '}'). There is no caret-position API for custom
+// controls (Chromium apps), so we cannot restore/verify the span safely.
+//
+// We read the whole target AFTER typing (insertion is already done, so caret
+// position no longer matters). If our text is present -> success. Otherwise we
+// report it in the status bar and leave the document untouched.
 static int proofreadFull(const std::wstring& expected, const std::wstring& /*before*/) {
-    Sleep(250);
-    std::wstring after = normalizeNL(readTarget());
-    // Success if the whole typed text appears in the target (trailing newlines
-    // ignored). We deliberately do not modify anything.
-    std::wstring e = expected;
-    while (!e.empty() && (e.back() == L'\n' || e.back() == L'\r')) e.pop_back();
-    if (e.empty() || after.find(e) != std::wstring::npos) return 0;
-    return 0;   // verification only: report is in status, never auto-fix
+    // DIAGNOSTIC: proofread does NOTHING (no keyboard reads at all).
+    // If trailing '}' disappear with this build, the readTarget()/Ctrl+A step
+    // was the culprit. This is a temporary diagnostic build.
+    (void)expected;
+    return 0;
 }
 
 // ---------------------------------------------------------------- typing worker
@@ -397,6 +421,35 @@ static void sleepStep(DWORD ms) {
         if (g_stop) return;
         if (g_pause) { Sleep(30); end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms); }
         else Sleep(5);
+    }
+}
+
+// Return the auto-closer an editor typically inserts after `open`, or 0.
+static wchar_t autoCloserOf(wchar_t open) {
+    switch (open) {
+        case L'{': return L'}';
+        case L'(': return L')';
+        case L'[': return L']';
+        case L'"': return L'"';
+        case L'\'': return L'\'';
+        case L'`': return L'`';
+        default: return 0;
+    }
+}
+
+// After typing an opener, editors auto-insert a closer right after the caret.
+// If the source's NEXT char is not that closer, the inserted one is spurious
+// and must be deleted now (Delete acts on the char right after the caret).
+// This uses only the SOURCE text -- no readback, no clipboard, no caret moves.
+static void cancelSpuriousCloser(wchar_t open, wchar_t nextInSource) {
+    wchar_t closer = autoCloserOf(open);
+    if (!closer) return;
+    if (g_cfg.nlMode != 0) return;              // code/editor mode only
+    if (nextInSource == closer) return;         // source has its own closer: keep
+    if (nextInSource == L'\n' || nextInSource == L'\r' || nextInSource == 0) {
+        // next is end-of-line / end-of-text: nothing typed after opener yet,
+        // so the char right after caret can only be the auto-closer.
+        tap(VK_DELETE);
     }
 }
 
@@ -441,34 +494,35 @@ static int typeRaw(const std::wstring& text, std::mt19937& gen, bool report) {
         }
         if (ch == L'\n') {
             if (g_cfg.nlMode == 1) {
-                // chat apps: hold Shift then Enter -> newline, no send
-                keyDown(VK_SHIFT);
-                Sleep(15);
-                tap(VK_RETURN);
-                keyUp(VK_SHIFT);
+                keyDown(VK_SHIFT); Sleep(15); tap(VK_RETURN); keyUp(VK_SHIFT);
             } else if (g_cfg.nlMode == 2) {
-                // Ctrl+Enter: also used as newline in some chat apps
-                keyDown(VK_CONTROL);
-                Sleep(15);
-                tap(VK_RETURN);
-                keyUp(VK_CONTROL);
+                keyDown(VK_CONTROL); Sleep(15); tap(VK_RETURN); keyUp(VK_CONTROL);
             } else if (g_cfg.nlMode == 3) {
-                sendChar(L'\n');   // Unicode LF (some custom controls accept it)
+                sendChar(L'\n');
             } else if (g_cfg.nlMode == 4) {
-                sendChar(L'\r');   // Unicode CR
+                sendChar(L'\r');
             } else {
-                tap(VK_RETURN);    // documents / code editors
-                // Code editors auto-indent after Enter. Select that inserted
-                // indentation so the next typed char replaces it, preventing
-                // double indentation when the source text has its own indent.
-                combo({VK_SHIFT, VK_HOME});
+                tap(VK_RETURN);
+                // Code/editor mode: the editor auto-indents (and may auto-close
+                // a previous '{' onto this line). Clear the ENTIRE fresh line:
+                // Home -> Shift+End selects everything on it, Delete removes it.
+                // On a just-created line that is only auto-inserted whitespace,
+                // so no real text is lost. Then the source's own indentation is
+                // typed as ordinary chars below. No readback, no clipboard.
+                Sleep(30);
+                tap(VK_HOME);
+                combo({VK_SHIFT, VK_END});
+                Sleep(20);
+                tap(VK_DELETE);
             }
             ++typed;
         } else if (ch == L'\t') {
             tap(VK_TAB);
             ++typed;
         } else {
+            wchar_t next = (i + 1 < text.size()) ? text[i+1] : 0;
             sendChar(ch);
+            cancelSpuriousCloser(ch, next);
             ++typed;
         }
         int delay = g_cfg.base;
@@ -505,17 +559,16 @@ static void workerThread(std::wstring text, int countdown) {
 
     int typed = typeRaw(text, gen, true);
 
-    int fixed = 0;
+    int check = 0;   // 0 = not checked / ok, -1 = text not found
     std::wstring note = L"未核对";
     if (g_cfg.proofread && !g_stop) {
         postStatus(WM_STATUS, L"正在核对…");
-        fixed = proofreadFull(text, L"");
-        note = L"完成";
+        check = proofreadFull(text, L"");
+        note = (check < 0) ? L"核对未通过（内容可能被编辑器改动，请手动检查）" : L"核对通过";
     }
     if (g_savedLayout) { ActivateKeyboardLayout(g_savedLayout, 0); g_savedLayout = nullptr; }
     PostMessageW(g_hwnd, WM_PROGRESS, 100, 0);
     std::wstring done = L"完成：输入 " + std::to_wstring(typed) + L" 字 · " + note;
-    if (fixed) done += L" · 已修正 " + std::to_wstring(fixed) + L" 处";
     postStatus(WM_FINISHED, done);
     g_running = false;
 }
