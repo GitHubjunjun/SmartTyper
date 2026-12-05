@@ -366,32 +366,38 @@ static bool fixByLine(const std::wstring& expected, const std::wstring& after) {
     return any;
 }
 
-// Prefer per-line in-place fix; fall back to full retype only when line count
-// differs or per-line fix didn't converge. No clipboard either way.
+// Proofread only the portion we typed. 'before' is the target's content before
+// typing, so the correct full text afterwards is before + expected. Never treat
+// pre-existing content as an error -- that would erase the user's own text.
 static int proofreadFull(const std::wstring& expected, const std::wstring& before) {
-    (void)before;
     Sleep(250);
     std::wstring after = readTarget();
-    if (sameText(after, expected)) return 0;   // already correct: nothing to do
+    std::wstring want = before + expected;   // what the whole target should read
+    if (sameText(after, want)) return 0;     // already correct: nothing to do
     if (g_stop) return 0;
 
-    if (fixByLine(expected, after)) {
+    // Auto-correction is only safe when the target started EMPTY. With
+    // pre-existing content, line-number based caret positioning drifts and
+    // rewriting lines duplicates or corrupts the user's own text. In that
+    // case we verify only and leave the text untouched.
+    if (before.empty()) {
+        if (fixByLine(want, after)) {
+            Sleep(250);
+            after = readTarget();
+            if (sameText(after, want)) return 1;
+        }
+        if (g_stop) return 0;
+
+        combo({VK_CONTROL, 'A'});
+        Sleep(80);
+        tap(VK_DELETE);
+        Sleep(150);
+        std::mt19937 rg(std::random_device{}());
+        typeRaw(expected, rg, false);   // pure keystroke input, no clipboard
         Sleep(250);
         after = readTarget();
         if (sameText(after, expected)) return 1;
     }
-    if (g_stop) return 0;
-
-    combo({VK_CONTROL, 'A'});
-    Sleep(80);
-    tap(VK_DELETE);
-    Sleep(150);
-    std::mt19937 rg(std::random_device{}());
-    typeRaw(expected, rg, false);   // pure keystroke input, no clipboard
-    Sleep(250);
-
-    after = readTarget();
-    if (sameText(after, expected)) return 1;
     return 0;
 }
 
