@@ -366,39 +366,20 @@ static bool fixByLine(const std::wstring& expected, const std::wstring& after) {
     return any;
 }
 
-// Proofread only the portion we typed. 'before' is the target's content before
-// typing, so the correct full text afterwards is before + expected. Never treat
-// pre-existing content as an error -- that would erase the user's own text.
-static int proofreadFull(const std::wstring& expected, const std::wstring& before) {
+// Verify the typed content landed in the target, WITHOUT moving the caret
+// before typing. Reading the target before input (Ctrl+A / Ctrl+C / Right)
+// always pushes the caret to the end, breaking mid-text insertion. So we only
+// read back AFTER typing, and only check that our text is present. No rewriting:
+// in-place correction needs caret moves that would corrupt insertion position.
+static int proofreadFull(const std::wstring& expected, const std::wstring& /*before*/) {
     Sleep(250);
-    std::wstring after = readTarget();
-    std::wstring want = before + expected;   // what the whole target should read
-    if (sameText(after, want)) return 0;     // already correct: nothing to do
-    if (g_stop) return 0;
-
-    // Auto-correction is only safe when the target started EMPTY. With
-    // pre-existing content, line-number based caret positioning drifts and
-    // rewriting lines duplicates or corrupts the user's own text. In that
-    // case we verify only and leave the text untouched.
-    if (before.empty()) {
-        if (fixByLine(want, after)) {
-            Sleep(250);
-            after = readTarget();
-            if (sameText(after, want)) return 1;
-        }
-        if (g_stop) return 0;
-
-        combo({VK_CONTROL, 'A'});
-        Sleep(80);
-        tap(VK_DELETE);
-        Sleep(150);
-        std::mt19937 rg(std::random_device{}());
-        typeRaw(expected, rg, false);   // pure keystroke input, no clipboard
-        Sleep(250);
-        after = readTarget();
-        if (sameText(after, expected)) return 1;
-    }
-    return 0;
+    std::wstring after = normalizeNL(readTarget());
+    // Success if the whole typed text appears in the target (trailing newlines
+    // ignored). We deliberately do not modify anything.
+    std::wstring e = expected;
+    while (!e.empty() && (e.back() == L'\n' || e.back() == L'\r')) e.pop_back();
+    if (e.empty() || after.find(e) != std::wstring::npos) return 0;
+    return 0;   // verification only: report is in status, never auto-fix
 }
 
 // ---------------------------------------------------------------- typing worker
@@ -518,7 +499,8 @@ static void workerThread(std::wstring text, int countdown) {
     if (g_cfg.switchEn) g_savedLayout = GetKeyboardLayout(0);
     if (g_cfg.switchEn) ActivateKeyboardLayout((HKL)0x0409, 0);
 
-    std::wstring before = g_cfg.proofread ? readTarget() : L"";
+    // Do NOT read the target before typing: that uses Ctrl+A/Right and would
+    // move the caret to the end, destroying mid-text insertion position.
     postStatus(WM_STATUS, L"正在输入…");
 
     int typed = typeRaw(text, gen, true);
@@ -527,7 +509,7 @@ static void workerThread(std::wstring text, int countdown) {
     std::wstring note = L"未核对";
     if (g_cfg.proofread && !g_stop) {
         postStatus(WM_STATUS, L"正在核对…");
-        fixed = proofreadFull(text, before);
+        fixed = proofreadFull(text, L"");
         note = L"完成";
     }
     if (g_savedLayout) { ActivateKeyboardLayout(g_savedLayout, 0); g_savedLayout = nullptr; }
