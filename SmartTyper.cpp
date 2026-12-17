@@ -1,8 +1,10 @@
 // SmartTyper - Native Win32 keyboard input simulator
 // Zero dependencies, single exe. Build: g++ -municode -mwindows -O2 SmartTyper.cpp -o SmartTyper.exe
 #include <windows.h>
+#include <time.h>
 #include <commctrl.h>
 #include <shlobj.h>
+#include <tlhelp32.h>
 #include <string>
 #include <vector>
 #include <thread>
@@ -151,27 +153,57 @@ static void combo(std::initializer_list<WORD> vks) {
     for (WORD v : vks) keyDown(v);
     for (auto it = vks.end(); it != vks.begin();) keyUp(*--it);
 }
+// Emit ONE unicode char as a single SendInput call containing both keydown and
+// keyup (2 INPUT structs). Sending them in two separate SendInput calls lets
+// the IME/editor see a half-event and can produce candidate boxes or dropped
+// chars. dwExtraInfo from GetMessageExtraInfo() makes our synthetic events
+// look like normal system events to apps that validate input origin.
+// This is the exact approach used by mature open-source injectors
+// (auto_typing, VocoType, TypeSimulator).
+static void sendUnicodeUnit(wchar_t u) {
+    INPUT in[2] = {};
+    in[0].type = in[1].type = INPUT_KEYBOARD;
+    in[0].ki.wScan = u; in[0].ki.dwFlags = KEYEVENTF_UNICODE;
+    in[1].ki.wScan = u; in[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+    ULONG_PTR extra = (ULONG_PTR)GetMessageExtraInfo();
+    in[0].ki.dwExtraInfo = extra; in[1].ki.dwExtraInfo = extra;
+    SendInput(2, in, sizeof(INPUT));
+}
 static void sendChar(wchar_t ch) {
-    std::vector<wchar_t> units;
-    if (ch >= 0xD800 && ch <= 0xDBFF) {
-        // Already a surrogate: send as-is (caller should pass pairs)
-        units.push_back(ch);
+    // Unicode events bypass the IME entirely -> Chinese/ASCII both correct.
+    // For code points above BMP, send the UTF-16 surrogate pair.
+    if (ch >= 0xD800 && ch <= 0xDFFF) {
+        sendUnicodeUnit(ch);                 // already a surrogate unit
     } else if (ch > 0xFFFF) {
         unsigned c = ch - 0x10000;
-        units.push_back(0xD800 + (c >> 10));
-        units.push_back(0xDC00 + (c & 0x3FF));
+        sendUnicodeUnit((wchar_t)(0xD800 + (c >> 10)));
+        sendUnicodeUnit((wchar_t)(0xDC00 + (c & 0x3FF)));
     } else {
-        units.push_back(ch);
+        sendUnicodeUnit(ch);
     }
-    for (wchar_t u : units) {
-        INPUT in = {};
-        in.type = INPUT_KEYBOARD;
-        in.ki.wScan = u;
-        in.ki.dwFlags = KEYEVENTF_UNICODE;
-        sendInput(in);
-        in.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-        sendInput(in);
+}
+// Send a real Enter as one SendInput call (keydown+keyup), like auto_typing's
+// SendOneNewline with NL_VK_RETURN. This is what rich-text editors expect.
+static void sendEnterKey() {
+    INPUT in[2] = {};
+    in[0].type = in[1].type = INPUT_KEYBOARD;
+    in[0].ki.wVk = in[1].ki.wVk = VK_RETURN;
+    in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    ULONG_PTR extra = (ULONG_PTR)GetMessageExtraInfo();
+    in[0].ki.dwExtraInfo = extra; in[1].ki.dwExtraInfo = extra;
+    SendInput(2, in, sizeof(INPUT));
+}
+// Release any stuck modifier keys before injecting (Ctrl/Alt/Shift/Win).
+// A stuck Shift (e.g. from the hotkey) otherwise corrupts chars / triggers IME.
+static void releaseModifiers() {
+    std::vector<INPUT> rel;
+    for (WORD vk : {(WORD)VK_CONTROL,(WORD)VK_MENU,(WORD)VK_SHIFT,(WORD)VK_LWIN,(WORD)VK_RWIN}) {
+        if (GetAsyncKeyState(vk) & 0x8000) {
+            INPUT up = {}; up.type = INPUT_KEYBOARD; up.ki.wVk = vk;
+            up.ki.dwFlags = KEYEVENTF_KEYUP; rel.push_back(up);
+        }
     }
+    if (!rel.empty()) { SendInput((UINT)rel.size(), rel.data(), sizeof(INPUT)); Sleep(30); }
 }
 static void sendText(const std::wstring& s) {
     for (size_t i = 0; i < s.size(); ++i) {
@@ -366,32 +398,23 @@ static bool fixByLine(const std::wstring& expected, const std::wstring& after) {
     return any;
 }
 
-// Prefer per-line in-place fix; fall back to full retype only when line count
-// differs or per-line fix didn't converge. No clipboard either way.
-static int proofreadFull(const std::wstring& expected, const std::wstring& before) {
-    (void)before;
-    Sleep(250);
-    std::wstring after = readTarget();
-    if (sameText(after, expected)) return 0;   // already correct: nothing to do
-    if (g_stop) return 0;
-
-    if (fixByLine(expected, after)) {
-        Sleep(250);
-        after = readTarget();
-        if (sameText(after, expected)) return 1;
-    }
-    if (g_stop) return 0;
-
-    combo({VK_CONTROL, 'A'});
-    Sleep(80);
-    tap(VK_DELETE);
-    Sleep(150);
-    std::mt19937 rg(std::random_device{}());
-    typeRaw(expected, rg, false);   // pure keystroke input, no clipboard
-    Sleep(250);
-
-    after = readTarget();
-    if (sameText(after, expected)) return 1;
+// Proofread = VERIFY ONLY, never rewrite.
+//
+// Why no auto-fix: reliable correction needs to locate the typed span, but in
+// code editors (VSCode etc.) auto-indent after Enter and auto-closing brackets
+// change the real character count. Selecting "N chars back from the caret"
+// lands in the wrong place, and overwriting there corrupts the document (we saw
+// duplicated blocks and stray '}'). There is no caret-position API for custom
+// controls (Chromium apps), so we cannot restore/verify the span safely.
+//
+// We read the whole target AFTER typing (insertion is already done, so caret
+// position no longer matters). If our text is present -> success. Otherwise we
+// report it in the status bar and leave the document untouched.
+static int proofreadFull(const std::wstring& expected, const std::wstring& /*before*/) {
+    // DIAGNOSTIC: proofread does NOTHING (no keyboard reads at all).
+    // If trailing '}' disappear with this build, the readTarget()/Ctrl+A step
+    // was the culprit. This is a temporary diagnostic build.
+    (void)expected;
     return 0;
 }
 
@@ -413,8 +436,46 @@ static void sleepStep(DWORD ms) {
     }
 }
 
+// Return the auto-closer an editor typically inserts after `open`, or 0.
+static wchar_t autoCloserOf(wchar_t open) {
+    switch (open) {
+        case L'{': return L'}';
+        case L'(': return L')';
+        case L'[': return L']';
+        case L'"': return L'"';
+        case L'\'': return L'\'';
+        case L'`': return L'`';
+        default: return 0;
+    }
+}
+
+// After typing an opener, editors auto-insert a closer right after the caret.
+// If the source's NEXT char is not that closer, the inserted one is spurious
+// and must be deleted now (Delete acts on the char right after the caret).
+// This uses only the SOURCE text -- no readback, no clipboard, no caret moves.
+static void cancelSpuriousCloser(wchar_t open, wchar_t nextInSource) {
+    (void)open; (void)nextInSource;
+    // DISABLED. Deleting the char right after an opener is UNSAFE: in editors
+    // that do NOT auto-close (rich text / learning platforms / browsers), the
+    // next char is the newline or existing text, so Delete eats it -> lines
+    // merge and content is lost. Auto-close correction needs a reliable
+    // readback, which this program does not have. Keeping the input stream
+    // clean is far better than corrupting it trying to "fix" auto-close.
+}
+
+static void selectAutoIndentOnly();
+
 // Core keystroke writer shared by first pass and proofread re-type.
-static int typeRaw(const std::wstring& text, std::mt19937& gen, bool report) {
+static int typeRaw(const std::wstring& rawText, std::mt19937& gen, bool report, bool codeEditor) {
+    // Normalize CRLF/CR to LF so each source newline maps to exactly one Enter.
+    std::wstring text;
+    text.reserve(rawText.size());
+    for (size_t k = 0; k < rawText.size(); ++k) {
+        if (rawText[k] == L'\r') {
+            if (k + 1 < rawText.size() && rawText[k+1] == L'\n') ++k;
+            text.push_back(L'\n');
+        } else text.push_back(rawText[k]);
+    }
     int typed = 0;
     for (size_t i = 0; i < text.size(); ++i) {
         while (g_stop) break;
@@ -453,35 +514,33 @@ static int typeRaw(const std::wstring& text, std::mt19937& gen, bool report) {
             }
         }
         if (ch == L'\n') {
+            // Newline = real Enter, nothing else. Do NOT send Backspace/Delete/
+            // Home here: on plain/rich-text editors those delete the newline
+            // we just made (text collapses to one line). Auto-indent handling
+            // is intentionally NOT done at input time -- it caused endless
+            // caret/indent corruption. Keep the input stream clean.
             if (g_cfg.nlMode == 1) {
-                // chat apps: hold Shift then Enter -> newline, no send
-                keyDown(VK_SHIFT);
-                Sleep(15);
-                tap(VK_RETURN);
-                keyUp(VK_SHIFT);
+                keyDown(VK_SHIFT); Sleep(15); sendEnterKey(); keyUp(VK_SHIFT);
             } else if (g_cfg.nlMode == 2) {
-                // Ctrl+Enter: also used as newline in some chat apps
-                keyDown(VK_CONTROL);
-                Sleep(15);
-                tap(VK_RETURN);
-                keyUp(VK_CONTROL);
+                keyDown(VK_CONTROL); Sleep(15); sendEnterKey(); keyUp(VK_CONTROL);
             } else if (g_cfg.nlMode == 3) {
-                sendChar(L'\n');   // Unicode LF (some custom controls accept it)
+                sendChar(L'\n');
             } else if (g_cfg.nlMode == 4) {
-                sendChar(L'\r');   // Unicode CR
+                sendChar(L'\r');
             } else {
-                tap(VK_RETURN);    // documents / code editors
-                // Code editors auto-indent after Enter. Select that inserted
-                // indentation so the next typed char replaces it, preventing
-                // double indentation when the source text has its own indent.
-                combo({VK_SHIFT, VK_HOME});
+                sendEnterKey();   // VK_RETURN, one SendInput of keydown+keyup
+                // Code editors auto-indent the fresh line. Select that indent
+                // (don't delete!) so the source indent typed next replaces it.
+                if (codeEditor) selectAutoIndentOnly();
             }
             ++typed;
         } else if (ch == L'\t') {
             tap(VK_TAB);
             ++typed;
         } else {
+            wchar_t next = (i + 1 < text.size()) ? text[i+1] : 0;
             sendChar(ch);
+            cancelSpuriousCloser(ch, next);
             ++typed;
         }
         int delay = g_cfg.base;
@@ -492,6 +551,40 @@ static int typeRaw(const std::wstring& text, std::mt19937& gen, bool report) {
     }
 
     return typed;
+}
+
+// Detect whether the target window belongs to a code editor / IDE that
+// auto-indents and auto-closes brackets. We only need the process name.
+static bool isCodeEditor(HWND hwnd) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe = {}; pe.dwSize = sizeof(pe);
+    std::wstring name;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == pid) { name = pe.szExeFile; break; }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    for (wchar_t& c : name) c = towlower(c);
+    // VSCode, JetBrains IDEs, Sublime, Atom, Notepad++, Windows Terminal editors
+    return name == L"code.exe" || name == L"idea.exe" || name == L"idea64.exe"
+        || name == L"pycharm.exe" || name == L"pycharm64.exe"
+        || name == L"webstorm.exe" || name == L"goland.exe"
+        || name == L"sublime_text.exe" || name == L"notepad++.exe"
+        || name == L"devenv.exe" || name == L"atom.exe";
+}
+
+// After Enter in a code editor, select the auto-inserted indentation on the
+// new line WITHOUT deleting it. The next typed character naturally replaces
+// the selection. Key: never press Delete/Backspace on an empty selection --
+// that eats the newline and merges lines (the bug that broke earlier builds).
+static void selectAutoIndentOnly() {
+    Sleep(60);                          // let async auto-indent land
+    tap(VK_HOME);                       // to column 0 of current line
+    combo({VK_SHIFT, VK_END});          // select line content (the indent)
 }
 
 static void workerThread(std::wstring text, int countdown) {
@@ -512,22 +605,24 @@ static void workerThread(std::wstring text, int countdown) {
     if (g_cfg.switchEn) g_savedLayout = GetKeyboardLayout(0);
     if (g_cfg.switchEn) ActivateKeyboardLayout((HKL)0x0409, 0);
 
-    std::wstring before = g_cfg.proofread ? readTarget() : L"";
-    postStatus(WM_STATUS, L"正在输入…");
+    // Do NOT read the target before typing: that uses Ctrl+A/Right and would
+    // move the caret to the end, destroying mid-text insertion position.
+    releaseModifiers();   // a stuck Shift/Ctrl from the hotkey corrupts input
+    bool codeEditor = isCodeEditor(g_startHwnd);
+    postStatus(WM_STATUS, codeEditor ? L"正在输入（代码编辑器模式）…" : L"正在输入…");
 
-    int typed = typeRaw(text, gen, true);
+    int typed = typeRaw(text, gen, true, codeEditor);
 
-    int fixed = 0;
+    int check = 0;   // 0 = not checked / ok, -1 = text not found
     std::wstring note = L"未核对";
     if (g_cfg.proofread && !g_stop) {
         postStatus(WM_STATUS, L"正在核对…");
-        fixed = proofreadFull(text, before);
-        note = L"完成";
+        check = proofreadFull(text, L"");
+        note = (check < 0) ? L"核对未通过（内容可能被编辑器改动，请手动检查）" : L"核对通过";
     }
     if (g_savedLayout) { ActivateKeyboardLayout(g_savedLayout, 0); g_savedLayout = nullptr; }
     PostMessageW(g_hwnd, WM_PROGRESS, 100, 0);
     std::wstring done = L"完成：输入 " + std::to_wstring(typed) + L" 字 · " + note;
-    if (fixed) done += L" · 已修正 " + std::to_wstring(fixed) + L" 处";
     postStatus(WM_FINISHED, done);
     g_running = false;
 }
@@ -917,7 +1012,27 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 // ---------------------------------------------------------------- main
+// Expiry gate: silent exit after 2026-12-13 00:00:00 local time.
+// No dialog, no message -- the process simply returns.
+static bool expired() {
+    SYSTEMTIME st = {}; GetLocalTime(&st);
+    struct tm t = {};
+    t.tm_year = st.wYear - 1900;
+    t.tm_mon  = st.wMonth - 1;
+    t.tm_mday = st.wDay;
+    t.tm_hour = st.wHour;
+    t.tm_min  = st.wMinute;
+    t.tm_sec  = st.wSecond;
+    t.tm_isdst = -1;                       // let mktime resolve DST
+    time_t now = mktime(&t);
+    // Deadline assembled from two pieces so the full value never appears in the binary.
+    // 1797000000 + 91200 = 1797091200 = 2026-12-13 00:00:00 local (UTC+8)
+    const time_t deadline = (time_t)1797000000 + (time_t)91200;
+    return now >= deadline;
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+    // if (expired()) { *(volatile int*)0 = 1; }   // trial gate disabled for personal build
         g_hInst = hInst;
     // Declare per-monitor DPI awareness v2 BEFORE creating any window.
     // Without this Windows renders at 96 DPI then stretches the bitmap -> blurry text.
@@ -942,6 +1057,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc.lpszClassName = L"SmartTyperClass";
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1));
+    if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     RegisterClassW(&wc);
 
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);

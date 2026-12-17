@@ -36,18 +36,19 @@
 
 ### 直接运行
 
-下载 `SmartTyper.exe`，双击即可。无需安装、无需依赖。
+到 [Releases](https://github.com/GitHubjunjun/SmartTyper/releases/latest) 下载 `SmartTyper.exe`，双击即可。无需安装、无需依赖。
 
 ### 从源码编译
 
-需要 MinGW-w64（或 MSVC）和支持 C++17 的编译器：
+需要 MinGW-w64（或 MSVC）和支持 C++17 的编译器。图标由 `SmartTyper.ico` + `SmartTyper.rc` 提供，需一起编译：
 
 ```bash
-g++ -municode -mwindows -O2 -std=c++17 SmartTyper.cpp -o SmartTyper.exe \
+windres -O coff SmartTyper.rc SmartTyper.res
+g++ -municode -mwindows -O2 -std=c++17 SmartTyper.cpp SmartTyper.res -o SmartTyper.exe \
     -lcomctl32 -luser32 -lkernel32 -lgdi32 -lcomdlg32
 ```
 
-MSVC 可直接建 Win32 项目编译 `SmartTyper.cpp`（需链接 `comctl32`）。
+MSVC 建 Win32 项目时把 `SmartTyper.rc` 加入资源编译（需链接 `comctl32`）。
 
 ---
 

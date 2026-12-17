@@ -36,16 +36,19 @@ Some input fields **block pasting** (online exams, certain web forms, remote des
 
 ### Run directly
 
-Download `SmartTyper.exe` and double-click it. No installation, no dependencies.
+Download `SmartTyper.exe` from [Releases](https://github.com/GitHubjunjun/SmartTyper/releases/latest) and double-click it. No installation, no dependencies.
 
 ### Build from source
 
-Requires MinGW-w64 (or MSVC) with C++17 support:
+Requires MinGW-w64 (or MSVC) with C++17 support. The icon comes from `SmartTyper.ico` + `SmartTyper.rc` and must be compiled in:
 
 ```bash
-g++ -municode -mwindows -O2 -std=c++17 SmartTyper.cpp -o SmartTyper.exe \
+windres -O coff SmartTyper.rc SmartTyper.res
+g++ -municode -mwindows -O2 -std=c++17 SmartTyper.cpp SmartTyper.res -o SmartTyper.exe \
     -lcomctl32 -luser32 -lkernel32 -lgdi32 -lcomdlg32
 ```
+
+For MSVC, add `SmartTyper.rc` to the Win32 project's resource compilation (link `comctl32`).
 
 With MSVC, create a Win32 project with `SmartTyper.cpp` and link `comctl32`.
 
