@@ -2,5 +2,6 @@
 *.log
 *.tmp
 *.res
+SmartTyper.exe
 Thumbs.db
 .DS_Store
